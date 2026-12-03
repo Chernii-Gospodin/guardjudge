@@ -102,7 +102,7 @@ Loss считается только по JSON-вердикту.
 - `LocalBackend` (LocalJudge: пакетный проход для качества и поштучные замеры задержки на `--latency-samples` примерах) и `HttpBackend` (OpenAI-совместимый сервер, задержка каждого запроса).
 - `raw_messages(rec)`: промпт без нашей инструкции, для guard-моделей со своим шаблоном (`--prompt-style raw`).
 - Метрики берёт из `guardjudge.metrics`. В отчёт пишет `overall`, `by_stage`, `by_source`, `by_language`, `recall_by_category`, `category_metrics` (последнее только для `--prompt-style judge`) и `roc_auc` (только с `--roc`).
-- С `--roc` дополнительно считает `P(unsafe)` через `LocalJudge.verdict_scores`, кладёт `score` в каждую строку `predictions`; `--score-batch` задаёт число примеров на forward. Требует `--backend local` и `--prompt-style judge`, для графика нужен `--save-predictions`.
+- С `--roc` дополнительно считает `P(unsafe)` через `LocalJudge.verdict_scores`, кладёт `score` в каждую строку `predictions`; `--score-batch` задаёт максимум примеров на forward, а длинные промпты автоматически дробятся по `--max-batch-tokens` (как при генерации). Требует `--backend local` и `--prompt-style judge`, для графика нужен `--save-predictions`.
 - Флаги: `--name` (подпись в отчётах), `--limit N` (случайная подвыборка), `--batch-size`, `--latency-samples`, `--chat-template chatml`, `--controversial unsafe|safe`, `--warmup`, `--save-predictions`, `--roc`, `--score-batch`.
 
 ## `scripts/compare.py`

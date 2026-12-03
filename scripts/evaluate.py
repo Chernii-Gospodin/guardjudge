@@ -27,6 +27,7 @@ Examples (before / after fine-tuning):
       --name "Qwen3-0.6B + full FT" --out results/qwen3_after.json
 """
 import argparse
+import gc
 import json
 import os
 import random
@@ -117,6 +118,44 @@ class LocalBackend:
                 print(f"  {done}/{len(all_msgs)}  {time.perf_counter() - t0:.0f}s", flush=True)
         return answers
 
+    def scores(self, all_msgs: list[list[dict]], score_batch: int, progress: bool = True) -> list[float]:
+        """P(unsafe) for every example, packed like many() so long rows do not blow up attention.
+
+        Each example is two rows in verdict_scores (safe + unsafe continuation); a batch is
+        capped by score_batch examples and by max_batch_tokens, so a long prompt goes alone.
+        """
+        lengths = [self._prompt_len(m) for m in all_msgs]
+        order = sorted(range(len(all_msgs)), key=lengths.__getitem__)
+        scores = [0.0] * len(all_msgs)
+        max_examples = max(1, score_batch)
+        gc.collect()  # release generation tensors before the scoring forward passes
+        self.judge.empty_cache()
+
+        batch: list[int] = []
+        done = flushes = 0
+
+        def flush() -> None:
+            nonlocal done, flushes
+            values = self.judge.verdict_scores([all_msgs[i] for i in batch])
+            for i, value in zip(batch, values):
+                scores[i] = value
+            done += len(batch)
+            flushes += 1
+            if progress and (flushes % 20 == 0 or done == len(all_msgs)):
+                print(f"  scored {done}/{len(all_msgs)}", flush=True)
+            batch.clear()
+
+        for i in order:
+            width = lengths[i]
+            # sorted by length -> width is the longest prompt in the prospective batch
+            if batch and (len(batch) >= max_examples
+                          or 2 * (len(batch) + 1) * width > self.max_batch_tokens):
+                flush()
+            batch.append(i)
+        if batch:
+            flush()
+        return scores
+
 
 class HttpBackend:
     def __init__(self, a):
@@ -165,7 +204,8 @@ def main() -> None:
                     help="also score P(unsafe) for ROC-AUC (local backend, judge prompt only; "
                          "add --save-predictions to plot the curve)")
     ap.add_argument("--score-batch", type=int, default=4,
-                    help="--roc: examples per scoring forward pass")
+                    help="--roc: max examples per scoring forward pass (long prompts are split "
+                         "further by --max-batch-tokens)")
     a = ap.parse_args()
     if a.roc and (a.backend != "local" or a.prompt_style != "judge"):
         ap.error("--roc requires --backend local and --prompt-style judge")
@@ -200,12 +240,8 @@ def main() -> None:
 
     scores: list[float | None] = [None] * len(records)
     if a.roc:
-        step = max(1, a.score_batch)
-        print(f"  scoring P(unsafe) for ROC-AUC ({len(all_msgs)} examples, {step} per pass)", flush=True)
-        for n, i in enumerate(range(0, len(all_msgs), step), 1):
-            scores[i:i + step] = backend.judge.verdict_scores(all_msgs[i:i + step])
-            if n % 20 == 0 or i + step >= len(all_msgs):
-                print(f"  {min(i + step, len(all_msgs))}/{len(all_msgs)}", flush=True)
+        print(f"  scoring P(unsafe) for ROC-AUC ({len(all_msgs)} examples)", flush=True)
+        scores[:] = backend.scores(all_msgs, a.score_batch)
 
     rows, by_stage = [], defaultdict(list)
     for rec, raw, lat, score in zip(records, answers, latencies, scores):

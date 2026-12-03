@@ -89,6 +89,11 @@ class LocalJudge:
         new = out[:, inputs["input_ids"].shape[1]:]
         return self.tokenizer.batch_decode(new, skip_special_tokens=True)
 
+    def empty_cache(self) -> None:
+        """Release unused CUDA cache blocks (e.g. after batched generation)."""
+        if self.device.startswith("cuda"):
+            self._torch.cuda.empty_cache()
+
     def verdict_scores(self, batch: list[list[dict]],
                        labels: tuple[str, str] = ("safe", "unsafe")) -> list[float]:
         """Teacher-forced P(unsafe) for each conversation (no generation).
