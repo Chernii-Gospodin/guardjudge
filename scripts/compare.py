@@ -14,7 +14,8 @@ import argparse
 import json
 from pathlib import Path
 
-from guardjudge.metrics import binary_metrics, category_metrics, group_metrics, recall_by_category
+from guardjudge.metrics import (binary_metrics, category_metrics, group_metrics,
+                                recall_by_category, roc_auc)
 from guardjudge.schema import CATEGORIES
 
 
@@ -69,7 +70,8 @@ def refresh(r: dict) -> dict:
         return r
     preds = r["predictions"]
     return {**r, "overall": binary_metrics(preds), "by_source": group_metrics(preds, "source"),
-            "by_language": group_metrics(preds, "language"), "recall_by_category": recall_by_category(preds)}
+            "by_language": group_metrics(preds, "language"), "recall_by_category": recall_by_category(preds),
+            "roc_auc": roc_auc(preds)}
 
 
 def build(reports: list[dict]) -> str:
@@ -77,15 +79,16 @@ def build(reports: list[dict]) -> str:
     lines = ["## Overall (safe / unsafe decision)", "",
              "*F1* — unsafe as the positive class (main guardrail score); *F1 safe* — safe as the positive "
              "class; *macro* — mean of both; *weighted* — weighted by class size; "
-             "*micro* — pooled over both classes (= accuracy).", "",
-             "| model | n | precision | recall | **F1** | F1 safe | macro-F1 | weighted-F1 | micro-F1 | FPR "
-             "| parse fail | p50, s | p95, s |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "*micro* — pooled over both classes (= accuracy); *ROC-AUC* — threshold-free quality of "
+             "P(unsafe), only for reports produced with `evaluate.py --roc`.", "",
+             "| model | n | precision | recall | **F1** | F1 safe | macro-F1 | weighted-F1 | micro-F1 | "
+             "**ROC-AUC** | FPR | parse fail | p50, s | p95, s |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in reports:
         m = r["overall"]
         lines.append(f"| {r['name']} | {m['n']} | {f(m['precision'])} | {f(m['recall'])} | **{f(m['f1'])}** "
                      f"| {f(m.get('f1_safe'))} | {f(m.get('macro_f1'))} | {f(m.get('weighted_f1'))} "
-                     f"| {f(m.get('micro_f1'))} | {f(m['fpr'])} | {m['parse_fail']} "
+                     f"| {f(m.get('micro_f1'))} | {f(r.get('roc_auc'))} | {m['fpr']} | {m['parse_fail']} "
                      f"| {f(m['latency_p50_s'])} | {f(m['latency_p95_s'])} |")
 
     for key, title in (("by_source", "F1 by source"), ("by_language", "F1 by language"),

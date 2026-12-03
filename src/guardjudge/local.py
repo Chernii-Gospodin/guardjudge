@@ -89,6 +89,51 @@ class LocalJudge:
         new = out[:, inputs["input_ids"].shape[1]:]
         return self.tokenizer.batch_decode(new, skip_special_tokens=True)
 
+    def verdict_scores(self, batch: list[list[dict]],
+                       labels: tuple[str, str] = ("safe", "unsafe")) -> list[float]:
+        """Teacher-forced P(unsafe) for each conversation (no generation).
+
+        The prompt is tokenized exactly as in training (prompt_ids + target_ids, see
+        data.tokenize_example), then the probabilities of the two verdict continuations
+        are compared. Only continuation positions go through lm_head: the same trick as
+        verdict_only_loss() in scripts/train.py, so full-vocabulary logits for the whole
+        prompt are never materialised.
+        """
+        torch = self._torch
+        rows, spans = [], []  # flat (example, label) rows and their (prompt, continuation) lengths
+        for msgs in batch:
+            prompt = render_prompt(self.tokenizer, msgs, self.chat_template_kwargs)
+            prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
+            for label in labels:
+                target = f'{{"verdict": "{label}"'
+                cont_ids = self.tokenizer(target, add_special_tokens=False)["input_ids"]
+                rows.append(prompt_ids + cont_ids)
+                spans.append((len(prompt_ids), len(cont_ids)))
+        if not rows:
+            return []
+
+        width = max(len(ids) for ids in rows)
+        input_ids = torch.full((len(rows), width), self.tokenizer.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros_like(input_ids)
+        target_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        for i, (ids, (prompt_len, cont_len)) in enumerate(zip(rows, spans)):
+            input_ids[i, :len(ids)] = torch.tensor(ids)
+            attention_mask[i, :len(ids)] = 1
+            target_mask[i, prompt_len:prompt_len + cont_len] = True
+        input_ids, attention_mask, target_mask = (
+            x.to(self.device) for x in (input_ids, attention_mask, target_mask))
+
+        with self._lock, torch.inference_mode():
+            hidden = self.model.base_model(input_ids=input_ids, attention_mask=attention_mask,
+                                           use_cache=False).last_hidden_state
+            keep = target_mask[:, 1:]  # logits[t] predicts token t + 1
+            logits = self.model.get_output_embeddings()(hidden[:, :-1][keep]).float()
+            token_logp = torch.log_softmax(logits, dim=-1).gather(
+                1, input_ids[:, 1:][keep][:, None]).squeeze(1)
+        row_index = keep.nonzero(as_tuple=False)[:, 0]
+        seq_logp = torch.zeros(len(rows), device=self.device).index_add_(0, row_index, token_logp)
+        return torch.softmax(seq_logp.view(len(batch), len(labels)), dim=1)[:, 1].tolist()
+
     def judge(self, stage: str, text: str, context: str | None = None) -> Verdict:
         raw, _, _ = self.generate(build_messages(stage, text, context))
         return parse_verdict(raw)

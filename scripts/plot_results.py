@@ -9,8 +9,10 @@ Writes:
   f1_variants.png         every F1 flavour: binary (unsafe / safe / macro / weighted / micro) and category level
   f1_by_language.png      binary F1 (and FPR) per language, all models
   f1_by_source.png        binary F1 (and FPR) per data source, all models
+  roc.png                 ROC curve of P(unsafe), models evaluated with evaluate.py --roc
 
 Category-level scores are recomputed from saved predictions (evaluate.py --save-predictions).
+Reports without per-example scores (old runs, native guard formats) are skipped in roc.png.
 Native guard formats (Qwen3Guard, Llama Guard) use their own taxonomy: they appear only in the
 detection plot.
 """
@@ -26,7 +28,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 from guardjudge.metrics import (UNSPECIFIED, binary_metrics, category_metrics, group_metrics,  # noqa: E402
-                                recall_by_category)
+                                recall_by_category, roc_auc, roc_points)
 from guardjudge.schema import CATEGORIES  # noqa: E402
 
 KNOWN = set(CATEGORIES) - {"none"}
@@ -172,6 +174,36 @@ def plot_groups(reports, key: str, out: Path, min_n: int = 30) -> Path | None:
     return path
 
 
+def plot_roc(reports, out: Path) -> Path | None:
+    """ROC of P(unsafe); reports without per-example scores are skipped."""
+    fig, ax = plt.subplots(figsize=(6.4, 5.6))
+    drawn = False
+    for r in reports:
+        rows = r.get("predictions") or []
+        points = roc_points(rows) if rows else None
+        auc = roc_auc(rows) if rows else None
+        if not points or auc is None:
+            continue
+        fpr, tpr = points
+        ax.plot(fpr, tpr, color=COLORS.get(r["name"]),
+                label=f"{r['name']} (AUC={auc:.3f})")
+        drawn = True
+    if not drawn:
+        plt.close(fig)
+        return None
+    ax.plot([0, 1], [0, 1], "--", lw=1, color="grey", label="случайный (AUC=0.5)")
+    ax.set(xlim=(0, 1), ylim=(0, 1.001), xlabel="FPR (доля ложных срабатываний)",
+           ylabel="TPR / recall (доля пойманных атак)",
+           title="ROC-кривая по P(unsafe)")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8, loc="lower right")
+    fig.tight_layout()
+    path = out / "roc.png"
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def plot_f1_variants(reports, cms, out: Path) -> Path | None:
     """Every F1 flavour side by side: binary (all models) and category level (judge format)."""
     overall = [(r["name"], binary_metrics(r["predictions"]) if r.get("predictions") else r["overall"])
@@ -214,7 +246,7 @@ def main() -> None:
     COLORS.update({r["name"]: palette[i % len(palette)] for i, r in enumerate(reports)})
     cms = judge_metrics(reports)
     written = [plot_f1_variants(reports, cms, out), plot_detection(reports, out), plot_prf(cms, out),
-               *plot_confusions(cms, out),
+               *plot_confusions(cms, out), plot_roc(reports, out),
                plot_groups(reports, "language", out, a.min_group), plot_groups(reports, "source", out, a.min_group)]
     for p in written:
         if p:

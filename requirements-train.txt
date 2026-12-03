@@ -13,5 +13,8 @@ fastapi>=0.110
 uvicorn>=0.29
 openai>=1.40
 
+# Plots (scripts/plot_results.py)
+matplotlib>=3.8
+
 # Tests
 pytest

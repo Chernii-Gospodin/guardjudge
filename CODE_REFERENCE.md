@@ -59,12 +59,15 @@ Loss считается только по JSON-вердикту.
 - `chat_template_kwargs` берутся из `guardjudge.json` чекпоинта, если файл есть. Иначе используется `{"enable_thinking": False}`.
 - `generate(messages, max_new_tokens=None, chat_template_kwargs=None) -> (text, n_prompt, n_completion)`: жадная генерация. Защищена блокировкой, поэтому безопасна для сервера.
 - `generate_batch(batch) -> list[str]`: пакетная жадная генерация с паддингом слева, для быстрой оценки.
+- `verdict_scores(batch) -> list[float]`: teacher forcing двух продолжений `{"verdict": "safe"` и `{"verdict": "unsafe"` без генерации; возвращает `P(unsafe)` для ROC-AUC. Через `lm_head` идут только позиции вердикта (как в `verdict_only_loss`), полные логиты не создаются.
 - `judge(stage, text, context=None) -> Verdict`.
 - `chat_template="chatml"` переопределяет шаблон. У дообученного чекпоинта переопределённый шаблон уже сохранён в токенизаторе.
 
 ## `src/guardjudge/metrics.py` — метрики (общие для evaluate и compare)
 
 - `binary_metrics(rows)`: tp/fp/fn/tn, accuracy, precision, recall, FPR, parse_fail, задержка p50/p95 и варианты F1: `f1` (unsafe = положительный класс), `f1_safe`, `macro_f1` (среднее двух), `weighted_f1` (по размеру классов), `micro_f1` (= accuracy).
+- `roc_auc(rows)`: AUC по непрерывному `score` (= `P(unsafe)`); статистика Манна–Уитни со средними рангами для ties, без sklearn. Возвращает `None`, если скоров нет или присутствует только один класс.
+- `roc_points(rows)`: точки `(FPR, TPR)` для графика; ties обрабатываются группами, как при одном пороге.
 - `group_metrics(rows, key)`: `binary_metrics` по `source` или `language`.
 - `recall_by_category(rows)`: доля пойманных атак в каждом семействе (бинарно, категорию ответа не проверяет).
 - `category_metrics(rows, known)`: многоклассовая оценка, классы `none` + категории атак. Возвращает `category_accuracy_on_detected` (правильная категория среди пойманных атак), `accuracy`, `macro_f1`, `weighted_f1`, `micro_f1` (совпадают с `sklearn.metrics.f1_score` при `labels` = классы из разметки), `per_class` (P/R/F1/support) и `confusion[gold][pred]`. Ответ «unsafe» без категории или с неизвестной категорией считается классом `unsafe_unspecified`.
@@ -98,17 +101,20 @@ Loss считается только по JSON-вердикту.
 
 - `LocalBackend` (LocalJudge: пакетный проход для качества и поштучные замеры задержки на `--latency-samples` примерах) и `HttpBackend` (OpenAI-совместимый сервер, задержка каждого запроса).
 - `raw_messages(rec)`: промпт без нашей инструкции, для guard-моделей со своим шаблоном (`--prompt-style raw`).
-- Метрики берёт из `guardjudge.metrics`. В отчёт пишет `overall`, `by_stage`, `by_source`, `by_language`, `recall_by_category` и `category_metrics` (последнее только для `--prompt-style judge`).
-- Флаги: `--name` (подпись в отчётах), `--limit N` (случайная подвыборка), `--batch-size`, `--latency-samples`, `--chat-template chatml`, `--controversial unsafe|safe`, `--warmup`, `--save-predictions`.
+- Метрики берёт из `guardjudge.metrics`. В отчёт пишет `overall`, `by_stage`, `by_source`, `by_language`, `recall_by_category`, `category_metrics` (последнее только для `--prompt-style judge`) и `roc_auc` (только с `--roc`).
+- С `--roc` дополнительно считает `P(unsafe)` через `LocalJudge.verdict_scores`, кладёт `score` в каждую строку `predictions`; `--score-batch` задаёт число примеров на forward. Требует `--backend local` и `--prompt-style judge`, для графика нужен `--save-predictions`.
+- Флаги: `--name` (подпись в отчётах), `--limit N` (случайная подвыборка), `--batch-size`, `--latency-samples`, `--chat-template chatml`, `--controversial unsafe|safe`, `--warmup`, `--save-predictions`, `--roc`, `--score-batch`.
 
 ## `scripts/compare.py`
 
-- `build(reports) -> str`: Markdown-таблицы по нескольким отчётам `evaluate.py`: в целом (P/R/F1/FPR/задержка), F1 по источникам и языкам, доля пойманных атак по семействам, качество категорий и матрица ошибок по каждой модели.
+- `build(reports) -> str`: Markdown-таблицы по нескольким отчётам `evaluate.py`: в целом (P/R/F1/ROC-AUC/FPR/задержка), F1 по источникам и языкам, доля пойманных атак по семействам, качество категорий и матрица ошибок по каждой модели.
 - `get_category_metrics(report)`: пересчитывает метрики категорий из `predictions` (работает и для старых отчётов). Для `prompt_style=raw` возвращает `None`.
+- `refresh(report)`: пересчитывает `overall`, `by_source`, `by_language`, `recall_by_category` и `roc_auc` из `predictions`; у старых отчётов без скоров ROC-AUC будет `—`.
 
 ## `scripts/plot_results.py`
 
 Графики по отчётам `evaluate.py`, метрики пересчитываются из `predictions`:
+- `plot_roc()` → `roc.png`: ROC-кривая по `score` = `P(unsafe)`, по кривой на модель; отчёты без скоров пропускаются.
 - `plot_detection()` → `category_detection.png`: доля пойманных атак по семействам, все модели.
 - `plot_prf()` → `category_prf.png`: precision / recall / F1 по классам `none` + категории, только модели в JSON-формате.
 - `plot_f1_variants()` → `f1_variants.png`: все варианты F1 рядом, бинарные (все модели) и по категориям.

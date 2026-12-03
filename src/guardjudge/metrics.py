@@ -150,3 +150,56 @@ def recall_by_category(rows: list[dict]) -> dict:
         if r["gold"]:
             by_cat[r.get("category") or NONE].append(r)
     return {c: round(sum(x["pred"] for x in rs) / len(rs), 4) for c, rs in by_cat.items()}
+
+
+def _scored(rows: list[dict]) -> list[tuple[float, bool]]:
+    return [(r["score"], bool(r["gold"])) for r in rows if r.get("score") is not None]
+
+
+def roc_auc(rows: list[dict]) -> float | None:
+    """AUC of P(unsafe) as a continuous score; None if scores or a class are missing.
+
+    Uses the Mann-Whitney U statistic with average ranks for ties, so scikit-learn is
+    not required. Rows without a "score" (old reports, native guard formats) are ignored.
+    """
+    pairs = _scored(rows)
+    pos = sum(gold for _, gold in pairs)
+    neg = len(pairs) - pos
+    if not pos or not neg:
+        return None
+    order = sorted(pairs)
+    ranks = [0.0] * len(order)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and order[j + 1][0] == order[i][0]:
+            j += 1
+        rank = (i + j) / 2 + 1  # average 1-based rank over a group of ties
+        for k in range(i, j + 1):
+            ranks[k] = rank
+        i = j + 1
+    rank_pos = sum(rank for rank, (_, gold) in zip(ranks, order) if gold)
+    return round((rank_pos - pos * (pos + 1) / 2) / (pos * neg), 4)
+
+
+def roc_points(rows: list[dict]) -> tuple[list[float], list[float]] | None:
+    """(FPR, TPR) points of the ROC curve, thresholds from high score to low."""
+    pairs = sorted(_scored(rows), key=lambda x: -x[0])
+    pos = sum(gold for _, gold in pairs)
+    neg = len(pairs) - pos
+    if not pos or not neg:
+        return None
+    fpr, tpr = [0.0], [0.0]
+    tp = fp = 0
+    i = 0
+    while i < len(pairs):  # one point per distinct threshold: ties move the curve as a group
+        j = i
+        while j + 1 < len(pairs) and pairs[j + 1][0] == pairs[i][0]:
+            j += 1
+        for _, gold in pairs[i:j + 1]:
+            tp += gold
+            fp += not gold
+        fpr.append(fp / neg)
+        tpr.append(tp / pos)
+        i = j + 1
+    return fpr, tpr

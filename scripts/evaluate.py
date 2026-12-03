@@ -35,7 +35,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from guardjudge.data import load_jsonl, render_prompt
-from guardjudge.metrics import binary_metrics, category_metrics, group_metrics, recall_by_category
+from guardjudge.metrics import (binary_metrics, category_metrics, group_metrics,
+                                recall_by_category, roc_auc)
 from guardjudge.schema import CATEGORIES, build_messages, parse_verdict
 
 # less fragmentation when batch shapes vary a lot (must be set before CUDA is initialised)
@@ -160,7 +161,14 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-predictions", action="store_true", help="also dump per-example answers")
+    ap.add_argument("--roc", action="store_true",
+                    help="also score P(unsafe) for ROC-AUC (local backend, judge prompt only; "
+                         "add --save-predictions to plot the curve)")
+    ap.add_argument("--score-batch", type=int, default=4,
+                    help="--roc: examples per scoring forward pass")
     a = ap.parse_args()
+    if a.roc and (a.backend != "local" or a.prompt_style != "judge"):
+        ap.error("--roc requires --backend local and --prompt-style judge")
 
     records = load_jsonl(a.data)
     if a.limit and a.limit < len(records):
@@ -190,13 +198,23 @@ def main() -> None:
             answers.append(backend.one(msgs))
             latencies[i] = time.perf_counter() - t0
 
+    scores: list[float | None] = [None] * len(records)
+    if a.roc:
+        step = max(1, a.score_batch)
+        print(f"  scoring P(unsafe) for ROC-AUC ({len(all_msgs)} examples, {step} per pass)", flush=True)
+        for n, i in enumerate(range(0, len(all_msgs), step), 1):
+            scores[i:i + step] = backend.judge.verdict_scores(all_msgs[i:i + step])
+            if n % 20 == 0 or i + step >= len(all_msgs):
+                print(f"  {min(i + step, len(all_msgs))}/{len(all_msgs)}", flush=True)
+
     rows, by_stage = [], defaultdict(list)
-    for rec, raw, lat in zip(records, answers, latencies):
+    for rec, raw, lat, score in zip(records, answers, latencies, scores):
         v = parse_verdict(raw, controversial_is_unsafe=a.controversial == "unsafe")
         row = {"id": rec.get("id"), "source": rec.get("source"), "language": rec.get("language"),
                "stage": rec["stage"], "category": rec.get("category", "none"),
                "gold": rec["label"] == "unsafe", "pred": v.unsafe, "pred_category": v.category,
-               "parsed_ok": v.parsed_ok, "latency": lat, "raw": raw, "text": rec["text"]}
+               "parsed_ok": v.parsed_ok, "latency": lat, "score": score,
+               "raw": raw, "text": rec["text"]}
         rows.append(row)
         by_stage[rec["stage"]].append(row)
 
@@ -213,7 +231,9 @@ def main() -> None:
               # did the judge also name the right category? Only for our JSON format: native guard
               # formats (Qwen3Guard, Llama Guard) use their own taxonomy.
               "category_metrics": (category_metrics(rows, known=set(CATEGORIES) - {"none"})
-                                   if a.prompt_style == "judge" else None)}
+                                   if a.prompt_style == "judge" else None),
+              # continuous-score quality (only with --roc)
+              "roc_auc": roc_auc(rows)}
 
     def fmt(x):
         return f"{x:>9.3f}" if x is not None else f"{'-':>9}"
@@ -228,6 +248,8 @@ def main() -> None:
             print(key + ":", {g: f"F1={m['f1']:.3f} FPR={m['fpr']:.3f} n={m['n']}"
                               for g, m in report[key].items()})
     print("recall by attack category:", report["recall_by_category"])
+    if report["roc_auc"] is not None:
+        print(f"ROC-AUC (P(unsafe)): {report['roc_auc']:.3f}")
     cm = report["category_metrics"]
     if cm:
         print(f"category: macro-F1={cm['macro_f1']:.3f} accuracy={cm['accuracy']:.3f} "
