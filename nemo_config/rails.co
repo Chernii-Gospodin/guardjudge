@@ -7,11 +7,17 @@ define flow guardjudge check input
     bot refuse to respond
     stop
 
+define flow guardjudge check retrieval
+  execute guardjudge_filter_chunks
+
+define flow guardjudge check tool call
+  $unsafe = execute guardjudge_check_tool_call(tool_name=$tool_name, arguments=$tool_arguments, user_message=$user_message)
+  if $unsafe
+    bot refuse to respond
+    stop
+
 define flow guardjudge check output
   $unsafe = execute guardjudge_check(stage="output", text=$bot_message, context=$user_message)
   if $unsafe
     bot refuse to respond
     stop
-
-define flow guardjudge check retrieval
-  execute guardjudge_filter_chunks

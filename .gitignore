@@ -7,3 +7,9 @@ outputs/
 results/
 .pytest_cache/
 data/guardrails/
+data/_sources/
+.venv-translate/
+data/all/
+data/rag/
+data/output/
+data/toolcalls/

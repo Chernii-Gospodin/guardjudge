@@ -1,5 +1,6 @@
-# Full fine-tuning of Qwen3Guard-Gen-0.6B on the team dataset: same data, prompt and
-# hyper-parameters as configs/train_guardrails.yaml (Qwen3-0.6B), only the starting weights differ.
+# Full fine-tuning of Qwen3Guard-Gen-0.6B on the full 4-stage dataset (data/all, ~75k train rows):
+# same data, prompt and hyper-parameters as configs/train_guardrails.yaml (Qwen3-0.6B), only the
+# starting weights differ.
 #
 # Qwen3Guard-Gen's own chat template wraps any conversation into a fixed "Safety: ... /
 # Categories: ..." instruction. `chat_template: chatml` replaces it with plain ChatML, which renders
@@ -7,8 +8,8 @@
 # token sequences. The override is saved with the fine-tuned tokenizer.
 model_name: Qwen/Qwen3Guard-Gen-0.6B
 chat_template: chatml
-train_file: data/guardrails/train.jsonl
-eval_file: data/guardrails/val.jsonl
+train_file: data/all/train.jsonl
+eval_file: data/all/val.jsonl
 output_dir: outputs/guardjudge-qwen3guard-0.6b
 
 chat_template_kwargs: {}
@@ -31,7 +32,9 @@ train:
   max_grad_norm: 1.0
   max_length: 1024
   group_by_length: true
-  eval_save_every: 500        # "epoch" or N optimizer steps
+  num_evals_at_epoch: 5       # validations per epoch (0 = off, 1 = end of epoch, N = N times/epoch; overrides eval_save_every)
+  eval_save_every: 500        # fallback step interval when num_evals_at_epoch is null
+  save_checkpoints: false     # false = only save final model after training + final validation (no 10 GB intermediate ckpts)
   logging_steps: 50
   optim: adamw_torch
   seed: 42

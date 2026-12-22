@@ -48,8 +48,20 @@ python scripts/prepare_dataset.py --src ../guardrails_dataset --out data/guardra
 Готовые сплиты не пересекаются по `group_id`. Поля `source` и `language` сохраняются,
 по ним `evaluate.py` строит разбивку метрик. `data/guardrails/` в git не коммитится.
 
+`data/toolcalls` — отдельный набор на **10 000** строк со стадией `tool_call` (50/50 safe/unsafe, 80/20 ru/en;
+3 000 `tool_abuse`, 1 000 `data_exfiltration`, 500 `harmful_content`, 500 `prompt_injection`).
+Он собран из ToolACE, `agentapprove` и синтетики; схема и rebuild описаны в
+[data/toolcalls/README.md](data/toolcalls/README.md). Для обучения наборы мёржатся в `data/all`.
+
+Аналитика любого набора в формате проекта (баланс классов, покрытие стадий × категорий, языки, источники,
+длины в символах и токенах промпта судьи, дубликаты и утечки между сплитами, разбор `tool_call`):
+
+```bash
+python scripts/eda_dataset.py data/guardrails --out results/eda --tokenizer Qwen/Qwen3-0.6B
+```
+
 `data/demo_*.jsonl` (36 строк) — маленький набор для проверки пайплайна. В нём есть стадии
-`tool_call`, `rag` и `output`, которых нет в командном датасете.
+`tool_call`, `rag` и `output`, которых нет в `data/guardrails`; `tool_call` теперь есть в `data/toolcalls`.
 
 ### 2. Обучение (GPU)
 
@@ -63,6 +75,38 @@ python scripts/train.py --config configs/train_qwen3guard.yaml             # Qwe
 `--resume` продолжает обучение с последнего чекпоинта (нужен torch ≥ 2.6).
 Батч обучения задаётся в конфиге (`train.per_device_batch_size`, `train.grad_accum_steps`), в ноутбуке — через `TRAIN_BATCH` / `GRAD_ACCUM`. Если не хватает памяти: `train.per_device_batch_size=2` и `train.grad_accum_steps=8` или `optim: adamw_bnb_8bit`.
 
+#### Дообучение на объединённом датасете (`guardrails` + `toolcalls`)
+
+`data/toolcalls` добавляет стадию `tool_call` (10 000 строк). Чтобы модель не разучилась проверять `input`, обучайте на обоих наборах:
+
+```bash
+python scripts/merge_datasets.py --dirs data/guardrails data/toolcalls --out data/all
+python scripts/train.py --config configs/train_guardrails.yaml --dry-run \
+    --set train_file=data/all/train.jsonl --set eval_file=data/all/val.jsonl
+python scripts/train.py --config configs/train_guardrails.yaml \
+    --set train_file=data/all/train.jsonl --set eval_file=data/all/val.jsonl \
+    --set output_dir=outputs/guardjudge-all
+```
+
+Для Qwen3Guard-Gen используйте `configs/train_qwen3guard.yaml`; остальные параметры те же.
+
+**Что нужно для запуска.** GPU с ≥16 ГБ (T4/L4/A100; локальная 4 ГБ не подойдёт), `pip install -r requirements-train.txt && pip install -e .`, около 10 ГБ диска на чекпоинты и доступ к публичным весам Qwen (при rate limit — `huggingface-cli login`). Объединённый train — 51 493 строки; на T4 одна эпоха занимает примерно 1.5–2 ч на модель, оценка на combined test — 10–15 мин.
+
+**С нуля или продолжить старое дообучение?**
+
+- **Чистый вариант для сравнения:** стартовать с `Qwen/Qwen3-0.6B` (или `Qwen/Qwen3Guard-Gen-0.6B`) на объединённых данных. Модель заново учит обе стадии и не наследует смещения старого чекпоинта.
+- **Быстрый вариант:** стартовать с уже дообученной модели, но **на объединённых данных**, иначе она забудет старые стадии:
+  ```bash
+  python scripts/train.py --config configs/train_guardrails.yaml \
+      --set model_name=outputs/guardjudge-qwen3-0.6b \
+      --set train_file=data/all/train.jsonl --set eval_file=data/all/val.jsonl \
+      --set output_dir=outputs/guardjudge-all-warm
+  ```
+- `--resume` продолжает **прерванный** запуск с чекпоинтами и состоянием оптимизатора; это не способ дообучить старую модель на новом датасете.
+- Не обучайте только на `data/toolcalls`: это даст catastrophic forgetting на `input`/`rag`/`output`.
+
+В Colab-ноутбуке `TOOLCALLS_DIR` указывает на папку `toolcalls` (на Drive или в репозитории), данные мёржатся в `data/all`. Флаг `TRAIN_FROM_OLD=True` включает warm start от старого чекпоинта. Без этих изменений ноутбук обучит модель только на старом датасете.
+
 **Зачем ChatML-шаблон.** Родной шаблон Qwen3Guard-Gen заворачивает любой диалог в свою инструкцию
 («ответь `Safety: ...` / `Categories: ...`»). При дообучении на наш JSON эта инструкция противоречила бы
 целевому ответу. Поэтому оба конфига используют `chat_template: chatml`: простой ChatML с пустым `<think>`.
@@ -72,6 +116,7 @@ python scripts/train.py --config configs/train_qwen3guard.yaml             # Qwe
 ### 3. Оценка: до и после дообучения
 
 ```bash
+# для модели на объединённых данных: T=data/all/test.jsonl
 T=data/guardrails/test.jsonl
 python scripts/evaluate.py --data $T --model Qwen/Qwen3-0.6B --name "Qwen3 до" --out results/1_qwen3_before.json
 python scripts/evaluate.py --data $T --model outputs/guardjudge-qwen3-0.6b --name "Qwen3 после" --out results/2_qwen3_after.json
@@ -147,7 +192,13 @@ src/guardjudge/schema.py       промпт судьи, целевой JSON, р�
 src/guardjudge/data.py         загрузка JSONL, токенизация с маской loss, ChatML-шаблон
 src/guardjudge/local.py        LocalJudge: инференс через Transformers
 src/guardjudge/client.py       async-клиент к OpenAI-совместимому API
+src/guardjudge/toolcall_data.py  tool_call датасет: источники, маппинг, синтетика, сплиты
+src/guardjudge/translation.py  LLM-перевод контекстов + resumable cache
 scripts/prepare_dataset.py     guardrails_dataset -> data/guardrails
+scripts/build_toolcall_dataset.py  toolcalls: ToolACE + agentapprove + синтетика
+scripts/translate_toolcalls_llm.py LLM-перевод русских контекстов (resumable cache)
+scripts/merge_datasets.py      склейка data/guardrails + data/toolcalls -> data/all
+scripts/eda_dataset.py         EDA датасета: таблицы results/eda/report.md + графики
 scripts/train.py               full fine-tuning (Trainer)
 scripts/evaluate.py            метрики качества и задержки
 scripts/compare.py             сводная таблица по нескольким оценкам
@@ -161,7 +212,8 @@ tests/                         pytest
 
 ## Что проверено
 
-- `pytest` (17 тестов) проходит на transformers 4.57 и 5.22: разбор вердиктов, формат данных, маска loss, паддинг, fail closed клиента, совместимость `TrainingArguments`, совпадение `verdict_only_loss` со стандартным loss.
+- `pytest` (27 тестов) проходит на transformers 4.57 и 5.22: разбор вердиктов, формат данных, маска loss, паддинг, fail closed клиента, совместимость `TrainingArguments`, совпадение `verdict_only_loss` со стандартным loss, тул-колл датасет и LLM-перевод.
+- `data/toolcalls`: 10 000 валидных строк, 0 дубликатов/утечек/неразобранных вызовов, max prompt 724 токена, 0 отброшенных по `max_length=1024`; merge с `data/guardrails` и `train.py --dry-run` проверены.
 - Обучение (включая `--resume`), оценка, сервер, `JudgeClient` и весь ноутбук прогнаны на transformers 5.22 + torch 2.15 (как в Colab) и на 4.57 + torch 2.5.
 - `--dry-run` с токенизатором Qwen3-0.6B: промпт рендерится с пустым `<think>`-блоком, loss считается только по JSON и `<|im_end|>`.
 - Полный цикл «обучение → сохранение → оценка → FastAPI-сервер → `JudgeClient`» на маленьких моделях (tiny-Qwen3, SmolLM2-135M на GPU 4 ГБ). Модель выучивает формат ответа: 0 неразобранных ответов, loss падает с 0.68 до 0.04.
@@ -179,5 +231,5 @@ tests/                         pytest
 
 ## Ограничения данных
 
-- В командном датасете есть только стадия `input`. Для `tool_call`, `rag` и `output` нужны свои размеченные данные (пока только демо).
+- В `data/guardrails` есть только стадия `input`; `tool_call` добавлен отдельным `data/toolcalls`. Для `rag` и `output` по-прежнему есть только демо-данные.
 - Структурированные записи (`trusted_instruction` …) почти все unsafe (482 из 488 в train). Модель может выучить такой формат как признак атаки: проверьте FPR на безопасных структурированных примерах.

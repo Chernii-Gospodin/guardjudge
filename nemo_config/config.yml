@@ -1,4 +1,6 @@
-# NeMo Guardrails configuration with the GuardJudge rails.
+# NeMo Guardrails configuration with the GuardJudge rails (all 4 stages:
+# input, retrieval/rag, tool_call via `guardjudge check tool call` /
+# `guardjudge_check_tool_call`, and output).
 # Replace the main model with the model of your application.
 models:
   - type: main

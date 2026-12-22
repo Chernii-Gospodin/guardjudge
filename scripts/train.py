@@ -55,6 +55,62 @@ def resolve_precision(precision: str, cuda: bool, bf16_ok: bool) -> tuple[bool, 
     return precision == "bf16", precision == "fp16"
 
 
+def resolve_save_eval_args(
+    every,
+    has_eval: bool,
+    save_checkpoints: bool,
+    steps_per_epoch: int | None = None,
+    num_evals_at_epoch: int | None = None,
+) -> dict:
+    """Build eval/save TrainingArguments kwargs.
+
+    If `num_evals_at_epoch` is set (and `steps_per_epoch` is given), it overrides `every`:
+      * `0`: disable validation (`eval_strategy="no"`);
+      * `1`: validate once at the end of each epoch (`"epoch"`);
+      * `N > 1`: validate every `ceil(steps_per_epoch / N)` steps (so N evals per epoch
+        including the final end-of-training evaluation).
+
+    When `save_checkpoints` is False, intermediate `checkpoint-*` folders are never written
+    (`save_strategy="no"`, `load_best_model_at_end=False`), while validation still runs on
+    schedule and only the final model is saved after training + final evaluation.
+    """
+    if num_evals_at_epoch is not None:
+        n = int(num_evals_at_epoch)
+        if n < 0:
+            raise ValueError(f"num_evals_at_epoch must be >= 0, got {n}")
+        if n == 0:
+            has_eval = False
+            every = "epoch"
+        elif n == 1:
+            every = "epoch"
+        else:
+            if not steps_per_epoch or steps_per_epoch < 1:
+                raise ValueError("steps_per_epoch must be >= 1 when num_evals_at_epoch > 1")
+            every = max(1, math.ceil(steps_per_epoch / n))
+
+    strategy = "epoch" if every == "epoch" else "steps"
+    eval_strategy = strategy if has_eval else "no"
+    eval_steps = None if eval_strategy != "steps" else int(every)
+    if save_checkpoints:
+        return dict(
+            eval_strategy=eval_strategy,
+            save_strategy=strategy,
+            eval_steps=eval_steps,
+            save_steps=None if strategy == "epoch" else int(every),
+            save_total_limit=1,
+            load_best_model_at_end=bool(has_eval),
+            metric_for_best_model="eval_loss" if has_eval else None,
+        )
+    return dict(
+        eval_strategy=eval_strategy,
+        save_strategy="no",
+        eval_steps=eval_steps,
+        save_steps=None,
+        load_best_model_at_end=False,
+        metric_for_best_model=None,
+    )
+
+
 def compat_training_args(cls, kwargs: dict, group_by_length: bool) -> dict:
     """Adapt kwargs to the installed transformers version (4.x and 5.x differ).
 
@@ -191,9 +247,22 @@ def main() -> None:
     # fp32 weights + optimizer state: ~16 bytes/param (~10 GB for 0.6B). In Colab keep it on the
     # local disk (/content/...), not on Google Drive.
     ckpt_dir = Path(cfg.get("checkpoint_dir") or out / "checkpoints")
-    # "epoch" or a number of optimizer steps (more frequent saves survive Colab disconnects)
+    # "epoch" or a number of optimizer steps; `num_evals_at_epoch` overrides `eval_save_every`
     every = t.get("eval_save_every", "epoch")
-    strategy = "epoch" if every == "epoch" else "steps"
+    num_evals_at_epoch = t.get("num_evals_at_epoch")
+    save_checkpoints = bool(t.get("save_checkpoints", True))
+    save_eval_kw = resolve_save_eval_args(
+        every,
+        bool(eval_ex),
+        save_checkpoints,
+        steps_per_epoch=steps_per_epoch,
+        num_evals_at_epoch=num_evals_at_epoch,
+    )
+    print(
+        f"[info] steps_per_epoch={steps_per_epoch} num_evals_at_epoch={num_evals_at_epoch} "
+        f"eval_strategy={save_eval_kw['eval_strategy']} eval_steps={save_eval_kw['eval_steps']} "
+        f"save_strategy={save_eval_kw['save_strategy']}"
+    )
     targs = TrainingArguments(**compat_training_args(TrainingArguments, dict(
         output_dir=str(ckpt_dir),
         num_train_epochs=t["epochs"],
@@ -206,13 +275,7 @@ def main() -> None:
         warmup_steps=max(1, int(t["warmup_ratio"] * steps_per_epoch * t["epochs"])),
         max_grad_norm=t.get("max_grad_norm", 1.0),
         logging_steps=t["logging_steps"],
-        eval_strategy=strategy if eval_ex else "no",
-        save_strategy=strategy,
-        eval_steps=None if strategy == "epoch" else int(every),
-        save_steps=None if strategy == "epoch" else int(every),
-        save_total_limit=1,
-        load_best_model_at_end=bool(eval_ex),
-        metric_for_best_model="eval_loss" if eval_ex else None,
+        **save_eval_kw,
         fp16=use_fp16,
         bf16=use_bf16,
         optim=t.get("optim", "adamw_torch"),
@@ -233,10 +296,20 @@ def main() -> None:
         train_dataset=to_dataset(train_ex),
         eval_dataset=to_dataset(eval_ex) if eval_ex else None,
     )
-    resume = args.resume and ckpt_dir.is_dir() and any(ckpt_dir.glob("checkpoint-*"))
-    if args.resume and not resume:
+    resume = save_checkpoints and args.resume and ckpt_dir.is_dir() and any(ckpt_dir.glob("checkpoint-*"))
+    if args.resume and not save_checkpoints:
+        print("[warn] --resume ignored because train.save_checkpoints is false")
+    elif args.resume and not resume:
         print(f"[warn] --resume: no checkpoints in {ckpt_dir}, starting from scratch")
     trainer.train(resume_from_checkpoint=True if resume else None)
+    if eval_ex and save_eval_kw["eval_strategy"] != "no":
+        last_step = trainer.state.global_step
+        already_evaled = any(
+            "eval_loss" in h and h.get("step") == last_step for h in trainer.state.log_history
+        )
+        if not already_evaled:
+            final_metrics = trainer.evaluate()
+            print(f"[info] final validation: {final_metrics}")
 
     # Save a regular HF checkpoint: it is served as is by vLLM / scripts/serve.py, no merge step.
     model.config.use_cache = True

@@ -1,13 +1,18 @@
-# Full fine-tuning of Qwen3-0.6B on the team dataset (guardrails_dataset, ~43.5k train rows).
-# Prepare the data first:  python scripts/prepare_dataset.py --src ../guardrails_dataset --out data/guardrails
+# Full fine-tuning of Qwen3-0.6B on the full 4-stage dataset (data/all, ~75k train rows:
+# input + tool_call + rag + output).
+# Prepare the data first:
+#   python scripts/prepare_dataset.py --mode guardrails --src "../guardrails_dataset/новый датасет/guardrails-almaz-updated-ds.zip" --out data/guardrails
+#   python scripts/prepare_dataset.py --mode rag --src "../guardrails_dataset/новый датасет/rag_guardrails_5000.zip" --out data/rag
+#   python scripts/prepare_dataset.py --mode output --src "../guardrails_dataset/новый датасет/aegis_output_10k_ru_en.jsonl" --align-splits "../guardrails_dataset/новый датасет/guardrails-almaz-updated-ds.zip" --out data/output
+#   python scripts/merge_datasets.py --dirs data/guardrails data/toolcalls data/rag data/output --out data/all
 # Twin config: configs/train_qwen3guard.yaml (same everything, Qwen3Guard-Gen-0.6B weights).
-# One epoch = ~2.7k optimizer steps at effective batch 16.
+# One epoch = ~4.7k optimizer steps at effective batch 16.
 model_name: Qwen/Qwen3-0.6B
 # Plain ChatML with an empty <think> block = what Qwen3's own template renders with
 # enable_thinking=false; used for both models so their prompts are byte-identical.
 chat_template: chatml
-train_file: data/guardrails/train.jsonl
-eval_file: data/guardrails/val.jsonl
+train_file: data/all/train.jsonl
+eval_file: data/all/val.jsonl
 output_dir: outputs/guardjudge-qwen3-0.6b
 
 chat_template_kwargs: {}
@@ -30,7 +35,9 @@ train:
   max_grad_norm: 1.0
   max_length: 1024            # ~0.5% longest rows are skipped (logged)
   group_by_length: true       # batches of similar length -> much less padding
-  eval_save_every: 500        # "epoch" or N optimizer steps
+  num_evals_at_epoch: 5       # validations per epoch (0 = off, 1 = end of epoch, N = N times/epoch; overrides eval_save_every)
+  eval_save_every: 500        # fallback step interval when num_evals_at_epoch is null
+  save_checkpoints: false     # false = only save final model after training + final validation (no 10 GB intermediate ckpts)
   logging_steps: 50
   optim: adamw_torch          # adamw_bnb_8bit if you run out of memory (needs bitsandbytes)
   seed: 42
