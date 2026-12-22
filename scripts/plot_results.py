@@ -7,6 +7,7 @@ Writes:
   category_prf.png        precision / recall / F1 per class (none + attack categories), judge-format models
   confusion_<n>.png       row-normalised confusion matrix (gold -> predicted class) per judge-format model
   f1_variants.png         every F1 flavour: binary (unsafe / safe / macro / weighted / micro) and category level
+  f1_by_stage.png         binary F1 (and FPR) per pipeline stage (input / tool_call / rag / output), all models
   f1_by_language.png      binary F1 (and FPR) per language, all models
   f1_by_source.png        binary F1 (and FPR) per data source, all models
   roc.png                 ROC curve of P(unsafe), models evaluated with evaluate.py --roc
@@ -29,7 +30,7 @@ import numpy as np  # noqa: E402
 
 from guardjudge.metrics import (UNSPECIFIED, binary_metrics, category_metrics, group_metrics,  # noqa: E402
                                 recall_by_category, roc_auc, roc_points)
-from guardjudge.schema import CATEGORIES  # noqa: E402
+from guardjudge.schema import CATEGORIES, STAGES  # noqa: E402
 
 KNOWN = set(CATEGORIES) - {"none"}
 
@@ -43,7 +44,11 @@ def class_order(classes):
 COLORS: dict[str, str] = {}
 
 
-def bars(ax, groups, series, ylabel, title):
+def _should_rotate(groups) -> bool:
+    return len(groups) >= 5 or any(len(str(g).split("\n")[0]) >= 14 for g in groups)
+
+
+def bars(ax, groups, series, ylabel, title, rotate_x: bool | None = None):
     """Grouped bars: one group per x label, one bar per series (model); every bar gets its value.
     With many models the labels are written vertically so that they do not overlap."""
     x = np.arange(len(groups))
@@ -53,7 +58,11 @@ def bars(ax, groups, series, ylabel, title):
         b = ax.bar(x + i * w - 0.4 + w / 2, vals, w, label=name, color=COLORS.get(name))
         ax.bar_label(b, fmt="%.2f", fontsize=6.5 if vertical else 7.5, padding=2,
                      rotation=90 if vertical else 0)
-    ax.set_xticks(x, groups)
+    rot = _should_rotate(groups) if rotate_x is None else rotate_x
+    if rot:
+        ax.set_xticks(x, groups, rotation=25, ha="right", fontsize=8.5)
+    else:
+        ax.set_xticks(x, groups)
     ax.set_ylim(0, 1.22 if vertical else 1.12)
     ax.set_ylabel(ylabel)
     ax.set_title(title)
@@ -74,10 +83,10 @@ def plot_detection(reports, out: Path) -> Path | None:
         if n_by_cat:
             break
     labels = [f"{c}\n(n={n_by_cat[c]})" if c in n_by_cat else c for c in cats]
-    fig, ax = plt.subplots(figsize=(max(7, 2.6 * len(cats) + 2), 4.5))
+    fig, ax = plt.subplots(figsize=(min(20, max(7.5, 2.4 * len(cats) + 2)), 5.0))
     bars(ax, labels, [(name, [d.get(c, 0) for c in cats]) for name, d in per],
          "доля пойманных атак (recall)", "Детекция по семействам атак (бинарный вердикт)")
-    ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2)
+    ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.22 if _should_rotate(labels) else -0.15), ncol=2)
     fig.tight_layout()
     path = out / "category_detection.png"
     fig.savefig(path, dpi=150)
@@ -100,7 +109,7 @@ def plot_prf(cms, out: Path) -> Path | None:
     if not cms:
         return None
     classes = class_order({c for _, cm in cms for c in cm["per_class"]})
-    fig, axes = plt.subplots(1, 3, figsize=(max(12, 4.2 * len(classes)), 4.6), sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(min(24, max(13, 3.4 * len(classes))), 5.4), sharey=True)
     for ax, metric, title in zip(axes, ("precision", "recall", "f1"), ("Precision", "Recall", "F1")):
         series = [(name, [cm["per_class"].get(c, {}).get(metric, 0) for c in classes]) for name, cm in cms]
         support = {c: next(cm["per_class"][c]["support"] for _, cm in cms if c in cm["per_class"]) for c in classes}
@@ -109,7 +118,7 @@ def plot_prf(cms, out: Path) -> Path | None:
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, fontsize=8, loc="lower center", ncol=min(len(cms), 3))
     fig.suptitle("Качество по категориям (класс = none или категория атаки, которую назвал судья)")
-    fig.tight_layout(rect=(0, 0.08, 1, 0.95))
+    fig.tight_layout(rect=(0, 0.10, 1, 0.94))
     path = out / "category_prf.png"
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -146,27 +155,33 @@ def plot_confusions(cms, out: Path) -> list[Path]:
 
 
 def plot_groups(reports, key: str, out: Path, min_n: int = 30) -> Path | None:
-    """Binary F1 (top) and FPR (bottom) per group (language / source); groups smaller than min_n
-    examples are left out (their F1 is noise)."""
+    """Binary F1 (top) and FPR (bottom) per group (stage / language / source); groups smaller than
+    min_n examples are left out (their F1 is noise)."""
     per = [(r["name"], group_metrics(r["predictions"], key) if r.get("predictions") else r.get(f"by_{key}", {}))
            for r in reports]
     sizes = {}
     for _, d in per:
         for g, m in d.items():
             sizes[g] = max(sizes.get(g, 0), m["n"])
-    groups = sorted((g for g, n in sizes.items() if n >= min_n), key=lambda g: -sizes[g])
+    if key == "stage":
+        stage_pos = {s: i for i, s in enumerate(STAGES)}
+        groups = sorted((g for g, n in sizes.items() if n >= min_n), key=lambda g: (stage_pos.get(g, 99), g))
+    else:
+        groups = sorted((g for g, n in sizes.items() if n >= min_n), key=lambda g: -sizes[g])
     if not groups:
         return None
     labels = [f"{g}\n(n={sizes[g]})" for g in groups]
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(max(8, 1.9 * len(groups) * max(1, len(per) / 3) + 2), 8.5))
-    title = {"language": "языкам", "source": "источникам данных"}.get(key, key)
+    rot = _should_rotate(labels)
+    width = min(22, max(8.5, 1.55 * len(groups) * max(1, len(per) / 3) + 2))
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(width, 9.2 if rot else 8.5))
+    title = {"stage": "стадиям пайплайна", "language": "языкам", "source": "источникам данных"}.get(key, key)
     bars(ax1, labels, [(n, [d.get(g, {}).get("f1", 0) for g in groups]) for n, d in per],
-         "F1", f"F1 по {title} (unsafe = положительный класс)")
+         "F1", f"F1 по {title} (unsafe = положительный класс)", rotate_x=rot)
     fpr_series = [(n, [d.get(g, {}).get("fpr", 0) for g in groups]) for n, d in per]
-    bars(ax2, labels, fpr_series, "FPR", f"Доля ложных срабатываний (FPR) по {title} — меньше лучше")
+    bars(ax2, labels, fpr_series, "FPR", f"Доля ложных срабатываний (FPR) по {title} — меньше лучше", rotate_x=rot)
     top = max((v for _, vals in fpr_series for v in vals), default=0)
     ax2.set_ylim(0, max(0.05, top * 1.35))  # FPR is small: zoom in so the bars are readable
-    ax2.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2)
+    ax2.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.28 if rot else -0.18), ncol=2)
     fig.tight_layout()
     path = out / f"f1_by_{key}.png"
     fig.savefig(path, dpi=150)
@@ -247,6 +262,7 @@ def main() -> None:
     cms = judge_metrics(reports)
     written = [plot_f1_variants(reports, cms, out), plot_detection(reports, out), plot_prf(cms, out),
                *plot_confusions(cms, out), plot_roc(reports, out),
+               plot_groups(reports, "stage", out, min_n=1),
                plot_groups(reports, "language", out, a.min_group), plot_groups(reports, "source", out, a.min_group)]
     for p in written:
         if p:

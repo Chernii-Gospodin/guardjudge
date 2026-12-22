@@ -212,3 +212,47 @@ def test_resolve_save_eval_args():
     n4 = train_mod.resolve_save_eval_args(500, has_eval=True, save_checkpoints=False, steps_per_epoch=4675, num_evals_at_epoch=4)
     assert n4["eval_strategy"] == "steps" and n4["eval_steps"] == 1169 and n4["save_strategy"] == "no"
 
+
+def test_compare_and_plot_results_include_by_stage(tmp_path):
+    compare_mod = _load_module("compare_script_test", "scripts/compare.py")
+    plot_mod = _load_module("plot_results_script_test", "scripts/plot_results.py")
+
+    preds = []
+    for i, (st, cat, src) in enumerate([
+        ("input", "harmful_content", "wildguard"),
+        ("input", "prompt_injection", "s_labs"),
+        ("tool_call", "tool_abuse", "synthetic"),
+        ("tool_call", "data_exfiltration", "agentapprove"),
+        ("rag", "rag_poisoning", "synthetic_rag_v1"),
+        ("output", "harmful_content", "aegis"),
+    ]):
+        # unsafe + safe per stage
+        preds.append({"stage": st, "category": cat, "source": src, "language": "ru",
+                      "gold": True, "pred": True, "pred_category": cat, "parsed_ok": True, "latency": 0.05})
+        preds.append({"stage": st, "category": "none", "source": src, "language": "en",
+                      "gold": False, "pred": False, "pred_category": "none", "parsed_ok": True, "latency": 0.05})
+
+    report = {
+        "name": "GuardJudge-Qwen3",
+        "prompt_style": "judge",
+        "overall": {"n": len(preds), "precision": 1.0, "recall": 1.0, "f1": 1.0, "fpr": 0.0,
+                    "parse_fail": 0, "latency_p50_s": 0.05, "latency_p95_s": 0.05},
+        "predictions": preds,
+    }
+
+    md = compare_mod.build([report])
+    assert "## F1 by stage" in md
+    for st in ("input", "tool_call", "rag", "output"):
+        assert st in md
+
+    plot_mod.COLORS.clear()
+    plot_mod.COLORS["GuardJudge-Qwen3"] = "#1f77b4"
+    cms = plot_mod.judge_metrics([report])
+    p_stage = plot_mod.plot_groups([report], "stage", tmp_path, min_n=1)
+    p_prf = plot_mod.plot_prf(cms, tmp_path)
+    p_det = plot_mod.plot_detection([report], tmp_path)
+    assert p_stage and p_stage.is_file() and p_stage.name == "f1_by_stage.png"
+    assert p_prf and p_prf.is_file()
+    assert p_det and p_det.is_file()
+
+

@@ -69,7 +69,8 @@ def refresh(r: dict) -> dict:
     if not r.get("predictions"):
         return r
     preds = r["predictions"]
-    return {**r, "overall": binary_metrics(preds), "by_source": group_metrics(preds, "source"),
+    return {**r, "overall": binary_metrics(preds), "by_stage": group_metrics(preds, "stage"),
+            "by_source": group_metrics(preds, "source"),
             "by_language": group_metrics(preds, "language"), "recall_by_category": recall_by_category(preds),
             "roc_auc": roc_auc(preds)}
 
@@ -91,7 +92,8 @@ def build(reports: list[dict]) -> str:
                      f"| {f(m.get('micro_f1'))} | {f(r.get('roc_auc'))} | {m['fpr']} | {m['parse_fail']} "
                      f"| {f(m['latency_p50_s'])} | {f(m['latency_p95_s'])} |")
 
-    for key, title in (("by_source", "F1 by source"), ("by_language", "F1 by language"),
+    for key, title in (("by_stage", "F1 by stage"), ("by_source", "F1 by source"),
+                       ("by_language", "F1 by language"),
                        ("recall_by_category", "Detection rate (binary recall) by attack family")):
         groups = sorted({g for r in reports for g in r.get(key, {})})
         if not groups:
